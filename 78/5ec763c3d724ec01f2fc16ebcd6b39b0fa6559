@@ -1,0 +1,24 @@
+README.md
+  s_595c0782bc160f::t_a276b3abba8a21 5-7,9,11-39,46,53,59,88-90,121,124-139,145-146,160-161
+VERSION
+  s_595c0782bc160f::t_c144a38730c8a8 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "785ec763c3d724ec01f2fc16ebcd6b39b0fa6559",
+  "prompts": {},
+  "sessions": {
+    "s_595c0782bc160f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d1d1abcf33554ca68d278859109eeb26",
+        "model": "deepseek-v4-pro"
+      },
+      "human_author": "Jett_Li <haitao.l@foxmail.com>",
+      "custom_attributes": {
+        "employee_email": "lihaitao@gofo.com"
+      }
+    }
+  }
+}
