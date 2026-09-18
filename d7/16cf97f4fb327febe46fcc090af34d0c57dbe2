@@ -1,0 +1,22 @@
+hook.py
+  s_595c0782bc160f::t_8efdbfff563212 2,4-15,22-23,25,30,52-53,57,75-76,98-122,124-126,128-129,131-133,155-156,158-159,161-169,172-173,175-178,181,183-187,189,192-236,250-263,265,268-271,274-275,277-304,308-315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "d716cf97f4fb327febe46fcc090af34d0c57dbe2",
+  "prompts": {},
+  "sessions": {
+    "s_595c0782bc160f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d1d1abcf33554ca68d278859109eeb26",
+        "model": "deepseek-v4-pro"
+      },
+      "human_author": "Jett_Li <haitao.l@foxmail.com>",
+      "custom_attributes": {
+        "employee_email": "lihaitao@gofo.com"
+      }
+    }
+  }
+}
