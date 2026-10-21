@@ -9,3 +9,7 @@ __pycache__/
 # 系统文件
 .DS_Store
 Thumbs.db
+.idea/git-ai-cb.iml
+.idea/misc.xml
+.idea/modules.xml
+.idea/vcs.xml
