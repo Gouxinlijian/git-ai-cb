@@ -1,0 +1,14 @@
+.gitignore
+  h_2e840e662f85ac 12-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.23",
+  "base_commit_sha": "e31f386a9834dcf865660b70147914a2c4cc52d5",
+  "prompts": {},
+  "humans": {
+    "h_2e840e662f85ac": {
+      "author": "Jett_Li <haitao.l@foxmail.com>"
+    }
+  }
+}
