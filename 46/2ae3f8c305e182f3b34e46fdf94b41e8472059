@@ -1,0 +1,38 @@
+install.sh
+  s_b0c168047ccdea::t_b52fcd8c1f5f77 220-233
+  s_b0c168047ccdea::t_9f2780ff7fc6dd 172-175
+VERSION
+  s_b0c168047ccdea::t_ce3e8ca9d17e5a 1
+hook.py
+  s_b0c168047ccdea::t_a4f6b30164b96d 307-328,334,336-339,342,349-351,358-361,374-381,388,391-393,397-398,401,445-448
+  s_b0c168047ccdea::t_af64ddf8cdf199 390,394-396,399-400,402-444
+  s_b0c168047ccdea::t_fb57ecf069143a 60-66
+  s_b0c168047ccdea::t_f87f7557e48b69 382,386
+  s_b0c168047ccdea::t_de5b52a065387f 383-385,387
+  s_b0c168047ccdea::t_04688a738178f6 19-23,35
+  s_b0c168047ccdea::t_dc757da2f52c2e 209-264
+README.md
+  s_b0c168047ccdea::t_fcaa153259b264 138-139,173-174
+  s_b0c168047ccdea::t_95d750afcc9746 27-29
+  s_b0c168047ccdea::t_f0492cb67b0037 68,137
+  s_b0c168047ccdea::t_d97e9e2859f4a9 23-26,30-31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "462ae3f8c305e182f3b34e46fdf94b41e8472059",
+  "prompts": {},
+  "sessions": {
+    "s_b0c168047ccdea": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1ad892d9746f47bdb741fd81e9c19309",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Jett_Li <haitao.l@foxmail.com>",
+      "custom_attributes": {
+        "employee_email": "lihaitao@gofo.com"
+      }
+    }
+  }
+}
