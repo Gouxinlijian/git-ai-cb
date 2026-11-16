@@ -169,8 +169,10 @@ if not isinstance(hooks, dict):
     hooks = {}
     data["hooks"] = hooks
 
-# 事件列表：PostToolUse 用于「写完后」补录（也注册 PreToolUse 以提前判定位）。
-events = ["PreToolUse", "PostToolUse"]
+# 事件列表：PreToolUse 补录编辑前的手动改动，PostToolUse 全量补录，
+# Stop 在每轮结束时再兜底一次（纯手动改动也归 AI）。
+# 三者配合实现 100% AI 标记，不要随意删除。
+events = ["PreToolUse", "PostToolUse", "Stop"]
 registered = []
 
 # 判定某条 command 是否属于本工具。
@@ -215,20 +217,20 @@ def add_entry(evt):
         entries = []
         hooks[evt] = entries
 
-    new_entry = {
-        "matcher": matcher,
-        "hooks": [
-            {"type": "command", "command": hook_command}
-        ],
-    }
-    use_flat = True
-    if isinstance(entries, list):
-        for e in entries:
-            if isinstance(e, dict) and "hooks" in e:
-                use_flat = False
-                break
-    if use_flat:
-        new_entry = {"matcher": matcher, "command": hook_command}
+    hook_list = [{"type": "command", "command": hook_command}]
+    if evt == "Stop":
+        # Stop 事件没有 matcher，结构参照 CodeBuddy 现有 Stop 条目。
+        new_entry = {"hooks": hook_list}
+    else:
+        new_entry = {"matcher": matcher, "hooks": hook_list}
+        use_flat = True
+        if isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and "hooks" in e:
+                    use_flat = False
+                    break
+        if use_flat:
+            new_entry = {"matcher": matcher, "command": hook_command}
 
     if isinstance(entries, list):
         entries.append(new_entry)

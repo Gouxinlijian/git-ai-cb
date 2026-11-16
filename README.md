@@ -20,6 +20,15 @@ git-ai 自带多个「agent preset」（`claude`、`cursor`、`codex` 等），�
 > 不改源码的前提下，`claude` 是接口最贴合 CodeBuddy 结构的一个。tool 名用的是
 > `claude`，但**模型名是真实的**，不会误报。
 
+## 归因范围（目标 100% AI）
+
+- `PreToolUse`：补录当前被编辑的文件，把「编辑前已存在的手动改动」也算作 AI。
+- `PostToolUse`：对工作区**全部未提交改动**（已跟踪改动 + 未跟踪新文件）逐个补录。
+- `Stop`：每轮 AI 结束时再兜底一次，把工作区改动全部归 AI。即使本轮 AI 没有编辑
+  任何文件（纯手动改动），提交后也会是 100% AI。
+- 模型名：`Stop` 事件通常不带 `model`，会复用最近一次编辑事件记录的模型。
+- 上限：单次最多补录 20 个文件（`GIT_AI_CB_MAX_FILES` 可调），超过 3MB 的文件跳过。
+
 ## 数据流
 
 ```
@@ -56,7 +65,7 @@ git-ai-cb/
 
 ## 版本
 
-版本号定义在仓库根目录的 `VERSION` 文件（当前 `0.2.0`）。
+版本号定义在仓库根目录的 `VERSION` 文件（当前 `0.2.2`）。
 `hook.py` 会读取该文件作为 `__version__`，主命令及各脚本也会读取它用于展示。
 升级时只需修改 `VERSION`。
 
@@ -125,7 +134,9 @@ git-ai-cb uninstall
    - 从 `model` 字段提取真实模型名（`custom-local:deepseek-v4-pro` → `deepseek-v4-pro`）；
    - 生成一个临时 Claude JSONL（`{"message":{"model":"<模型>"}}`），
      因为 git-ai 的 `claude` preset 只从 `transcript_path` 指向的 JSONL 解析模型；
-   - 用 `git-ai checkpoint claude --hook-input stdin` 提交 checkpoint。
+   - `PreToolUse` 只补录当前文件；`PostToolUse` 和 `Stop` 再取工作区全部改动
+     （`git diff HEAD` + `git ls-files --others`），逐个文件调用
+     `git-ai checkpoint claude --hook-input stdin`，把手动改动一并归为 AI。
 3. git-ai 把 checkpoint 写进自己的 working_log，提交时由它自带的 post-commit hook
    转成 git note，`git-ai stats` 即可看到 `claude::deepseek-v4-pro` 的 AI 行数。
 
@@ -159,3 +170,5 @@ export GIT_AI_CB_DEBUG=1
   其他 AI 工具继续使用 git-ai 原版，不受任何影响。
 - 本工具**不写 git-ai 的任何私有文件**，只调用 git-ai 公开的 `checkpoint` 命令，
   由 git-ai 自己负责 working_log 与 git note 的写入与归档，互不干扰、可随 git-ai 升级平滑兼容。
+- 本工具按「100% AI」口径归因：工作区里的手动改动、手动新建文件，会在 AI 编辑后一并
+  标记为 AI。如果需要保留人类与 AI 的严格区分，请勿启用本工具。

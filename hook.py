@@ -16,6 +16,11 @@
 
 输入：stdin 传入 CodeBuddy hook 的 JSON。
 输出：无（失败时静默，保证不阻塞 CodeBuddy 工具调用）。
+
+归因策略（100% AI）：
+  PreToolUse 补录「当前文件」，PostToolUse 再把「工作区全部未提交改动」
+  （已跟踪改动 + 未跟踪新文件）逐个补录。因此用户在同一工作区里的手动
+  修改，只要 AI 期间发生过一次编辑，就会一并被标记为 AI。
 """
 import json
 import os
@@ -27,7 +32,7 @@ import time
 from datetime import datetime, timezone
 
 # 版本号：优先读取同目录的 VERSION 文件，缺失时回退到内置默认值。
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 try:
     _version_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
     if os.path.isfile(_version_file):
@@ -51,6 +56,13 @@ FILE_EDIT_TOOLS = {
 
 # 临时 transcript 目录：用来存放给 git-ai 解析模型的 Claude JSONL。
 TMP_TRANSCRIPT_DIR = os.path.join(tempfile.gettempdir(), "git-ai-cb-transcripts")
+
+# 一次补录最多处理多少个改动文件（防止大仓库拖慢 CodeBuddy 工具调用）。
+# 可用环境变量 GIT_AI_CB_MAX_FILES 覆盖。
+MAX_CHECKPOINT_FILES = 20
+
+# git-ai 单文件上限为 3MB，超过的文件直接跳过，避免必然失败的调用。
+MAX_CHECKPOINT_FILE_SIZE = 3 * 1024 * 1024
 
 
 def _log(msg: str) -> None:
@@ -194,6 +206,62 @@ def write_temp_transcript(model: str, session_id: str) -> str:
     return path
 
 
+def _git_paths(workdir: str, *args):
+    """执行 git 并返回 NUL 分隔的路径列表；执行失败返回 None。"""
+    try:
+        proc = subprocess.run(
+            [locate_git_binary()] + list(args),
+            cwd=workdir,
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception as e:
+        _log("git %s 执行失败: %s" % (" ".join(args), e))
+        return None
+    if proc.returncode != 0:
+        return None
+    return [p for p in proc.stdout.decode("utf-8", "ignore").split("\0") if p]
+
+
+def list_workspace_changes(workdir: str) -> list:
+    """列出工作区全部未提交改动文件（已跟踪改动 + 未跟踪新文件）的绝对路径。
+
+    目的：让「AI 编辑发生时」工作区里已经存在的手动改动，也一并归给 AI，
+    从而使提交后的 AI 标记接近 100%。git-ai 单次 checkpoint 只接受一个
+    file_path，因此这里返回列表，由调用方逐个补录。
+    """
+    tracked = _git_paths(workdir, "diff", "--name-only", "-z", "HEAD")
+    if tracked is None:
+        # 仓库还没有 HEAD（首次提交前），退化为「工作区 + 暂存区」。
+        tracked = (_git_paths(workdir, "diff", "--name-only", "-z") or []) + (
+            _git_paths(workdir, "diff", "--cached", "--name-only", "-z") or []
+        )
+    untracked = _git_paths(workdir, "ls-files", "--others", "--exclude-standard", "-z") or []
+
+    files = []
+    for rel in tracked + untracked:
+        full = os.path.abspath(os.path.join(workdir, rel.replace("/", os.sep)))
+        try:
+            if not os.path.isfile(full):
+                continue  # 已删除的文件不需要补录
+            if os.path.getsize(full) > MAX_CHECKPOINT_FILE_SIZE:
+                continue  # 超过 git-ai 上限，必然失败
+        except OSError:
+            continue
+        files.append(full)
+    return files
+
+
+def max_checkpoint_files() -> int:
+    try:
+        v = int(os.environ.get("GIT_AI_CB_MAX_FILES", ""))
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return MAX_CHECKPOINT_FILES
+
+
 def build_claude_hook_input(data: dict) -> dict:
     """把 CodeBuddy hook 数据转成 git-ai claude preset 可识别的结构。
 
@@ -236,31 +304,61 @@ def build_claude_hook_input(data: dict) -> dict:
     return out
 
 
+def state_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".git-ai-cb-state.json")
+
+
+def load_state() -> dict:
+    try:
+        with open(state_path(), "r", encoding="utf-8") as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(workdir: str, model: str) -> None:
+    """记住最近一次补录的仓库与模型，供 Stop 事件兜底使用。"""
+    try:
+        with open(state_path(), "w", encoding="utf-8") as f:
+            json.dump({"workdir": workdir, "model": model}, f, ensure_ascii=False)
+    except Exception as e:
+        _log("写状态文件失败: %s" % e)
+
+
 def main() -> None:
     data = read_stdin()
     if not data:
         return
 
+    event = str(get_first(data, "hook_event_name", "hookEventName", default="PostToolUse"))
     tool = get_first(data, "tool_name", "toolName", default="")
-    if not isinstance(tool, str) or tool == "":
-        return
-    if tool.lower() not in FILE_EDIT_TOOLS:
+    is_edit = isinstance(tool, str) and tool != "" and tool.lower() in FILE_EDIT_TOOLS
+    # Stop：本轮 AI 结束，最后再做一次全量补录，覆盖「纯手动改动」场景。
+    is_stop = event.lower() in ("stop", "sessionend")
+    if not is_edit and not is_stop:
         return
 
-    # 定位 git 目录：CodeBuddy IDE 传的 cwd 可能是 IDE 安装目录，
-    # 优先用「被编辑文件」的路径定位 .git，找不到再回退到 cwd。
+    state = load_state()
     cwd = get_first(data, "cwd", "workingDirectory") or os.getcwd()
     ti = data.get("tool_input") or {}
     file_path = ""
     if isinstance(ti, dict):
         file_path = ti.get("file_path") or ti.get("filePath") or ti.get("path") or ""
 
+    # 定位 git 目录：CodeBuddy IDE 传的 cwd 可能是 IDE 安装目录，
+    # 优先用「被编辑文件」的路径定位 .git，找不到再回退到 cwd；
+    # Stop 事件没有文件路径，cwd 也找不到时用上次记录的仓库。
     git_dir = ""
     for base in ([file_path] if file_path else []) + [cwd]:
         gd = find_git_dir(base)
         if gd:
             git_dir = gd
             break
+    if not git_dir and is_stop:
+        gd = find_git_dir(state.get("workdir", "") or "")
+        if gd:
+            git_dir = gd
     if not git_dir:
         _log("未找到 .git 目录: cwd=%s file=%s" % (cwd, file_path))
         return
@@ -271,37 +369,83 @@ def main() -> None:
         _log("未找到 git-ai 可执行文件")
         return
 
-    claude_input = build_claude_hook_input(data)
-    payload = json.dumps(claude_input, ensure_ascii=False)
-
     workdir = os.path.dirname(git_dir) or cwd
-    try:
-        proc = subprocess.run(
-            [git_ai, "checkpoint", "claude", "--hook-input", "stdin"],
-            input=payload.encode("utf-8"),
-            cwd=workdir,
-            capture_output=True,
-            timeout=15,
-        )
-    except FileNotFoundError:
-        _log("git-ai 执行失败（找不到文件）: %s" % git_ai)
-        return
-    except subprocess.TimeoutExpired:
-        _log("git-ai checkpoint 超时")
-        return
-    except Exception as e:
-        _log("git-ai checkpoint 异常: %s" % e)
-        return
 
-    if proc.returncode != 0:
-        _log(
-            "git-ai checkpoint 返回 %s\n  stdout=%s\n  stderr=%s"
-            % (proc.returncode, proc.stdout.decode("utf-8", "ignore")[:500],
-               proc.stderr.decode("utf-8", "ignore")[:500])
-        )
-        return
+    # Stop 事件通常不带 model，回退到最近一次编辑事件记录的模型。
+    if not get_first(data, "model", default="") and is_stop:
+        cached_model = state.get("model", "")
+        if cached_model:
+            data["model"] = cached_model
 
-    _log("已提交 checkpoint: model=%s files=%s" % (normalize_model(get_first(data, "model", default="")), file_path))
+    # 统一用仓库根作为 cwd，避免 CodeBuddy 传 IDE 安装目录导致 git-ai 定位失败。
+    data["cwd"] = workdir
+    if is_stop:
+        # claude preset 依据 hook_event_name + tool_name 判断是否为文件编辑。
+        # Stop 两者都缺失，原样透传会被忽略（提交后不计入 AI 行），
+        # 因此借用 PostToolUse + Edit 的语义提交 checkpoint。
+        data["hook_event_name"] = "PostToolUse"
+        data["tool_name"] = "Edit"
+    claude_input = build_claude_hook_input(data)
+
+    # 补录目标：
+    #   PreToolUse  —— 只补录当前文件（编辑前已存在的手动改动一并归 AI）；
+    #   PostToolUse —— 当前文件 + 工作区全部改动；
+    #   Stop        —— 工作区全部改动（纯手动改动也归 AI）。
+    targets = []
+    seen = set()
+    if file_path:
+        cur = file_path if os.path.isabs(file_path) else os.path.join(workdir, file_path)
+        cur = os.path.abspath(cur)
+        targets.append(cur)
+        seen.add(os.path.normcase(cur))
+    if is_stop or str(claude_input.get("hook_event_name", "")).lower() == "posttooluse":
+        for f in list_workspace_changes(workdir):
+            key = os.path.normcase(f)
+            if key not in seen:
+                seen.add(key)
+                targets.append(f)
+
+    limit = max_checkpoint_files()
+    if len(targets) > limit:
+        _log("改动文件 %d 个，超过上限 %d，仅补录前 %d 个" % (len(targets), limit, limit))
+        targets = targets[:limit]
+
+    ok = 0
+    for target in targets:
+        payload = dict(claude_input)
+        payload["tool_input"] = {"file_path": target}
+        try:
+            proc = subprocess.run(
+                [git_ai, "checkpoint", "claude", "--hook-input", "stdin"],
+                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                cwd=workdir,
+                capture_output=True,
+                timeout=15,
+            )
+        except FileNotFoundError:
+            _log("git-ai 执行失败（找不到文件）: %s" % git_ai)
+            return
+        except subprocess.TimeoutExpired:
+            _log("git-ai checkpoint 超时: %s" % target)
+            continue
+        except Exception as e:
+            _log("git-ai checkpoint 异常: %s" % e)
+            continue
+
+        if proc.returncode != 0:
+            _log(
+                "git-ai checkpoint 返回 %s (file=%s)\n  stdout=%s\n  stderr=%s"
+                % (proc.returncode, target,
+                   proc.stdout.decode("utf-8", "ignore")[:300],
+                   proc.stderr.decode("utf-8", "ignore")[:300])
+            )
+            continue
+        ok += 1
+
+    model = normalize_model(get_first(data, "model", default=""))
+    if ok:
+        save_state(workdir, model)
+    _log("已提交 checkpoint: event=%s model=%s files=%d/%d" % (event, model, ok, len(targets)))
 
 
 if __name__ == "__main__":
