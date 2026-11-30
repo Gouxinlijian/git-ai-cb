@@ -1,0 +1,39 @@
+VERSION
+  s_b0c168047ccdea::t_16811a1e32a0e8 1
+README.md
+  s_b0c168047ccdea::t_da525d36ebe799 11-14,16-18
+  s_b0c168047ccdea::t_58a0bd65d6f6e6 65
+  s_b0c168047ccdea::t_b432c8ab6007f0 32-33,35,38
+  s_b0c168047ccdea::t_a914703cefbbc3 20,22
+  s_b0c168047ccdea::t_afd1ff801c94b1 23-25
+  s_b0c168047ccdea::t_59703f72932a5f 129,131-133,137,140,143-144,149
+  s_b0c168047ccdea::t_084be251c6047d 165-166
+hook.py
+  s_b0c168047ccdea::t_9849be1e420ea0 288-293
+  s_b0c168047ccdea::t_79b9b9843ba4f7 189
+  s_b0c168047ccdea::t_4e78e9188cf6ee 4-5,10,17-18,21
+  s_b0c168047ccdea::t_1f7abd9f9b8652 321-335,338
+  s_b0c168047ccdea::t_d38b87e8674a0b 294,297
+  s_b0c168047ccdea::t_6051ee9d38b75f 299
+  s_b0c168047ccdea::t_b72d2a035b749d 43
+  s_b0c168047ccdea::t_4ea76329b16049 307
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "80af80c8dcc436ce6acec127a45dce277751c237",
+  "prompts": {},
+  "sessions": {
+    "s_b0c168047ccdea": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1ad892d9746f47bdb741fd81e9c19309",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Jett_Li <haitao.l@foxmail.com>",
+      "custom_attributes": {
+        "employee_email": "lihaitao@gofo.com"
+      }
+    }
+  }
+}
