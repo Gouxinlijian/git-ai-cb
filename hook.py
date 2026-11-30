@@ -1,38 +1,24 @@
 #!/usr/bin/env python3
 """git-ai-cb: 把 CodeBuddy 的编辑事件「喂」给 git-ai，使 `git-ai stats` 能统计到。
 
-设计目标：
-  1. 不修改 git-ai 任何代码；
-  2. CodeBuddy 产生文件编辑时，把事件转换成 git-ai `claude` preset 能识别的
-     hook 输入，并调用 `git-ai checkpoint claude --hook-input stdin`；
-  3. git-ai 会把 checkpoint 写进它自己的 working_log，提交时由它自带的
-     post-commit 钩子转成 git note，`git-ai stats` 即可统计到 AI 行数。
-
-模型采集：
-  CodeBuddy 的 hook 输入带有 `model` 字段（如 "custom-local:deepseek-v4-pro"），
-  而 git-ai 的 claude preset 只从 `transcript_path` 指向的 Claude JSONL 解析模型。
-  因此这里生成一个临时 Claude JSONL（含 {"message":{"model":"<真实模型>"}}），
-  把 `transcript_path` 指向它，让 git-ai 的 extract_model 正确解析出模型名。
+使用 git-ai 的通用 `agent-v1` checkpoint，直接传入 Agent 名称和模型名。
+名称默认是 codebuddy，可通过 GIT_AI_CB_AGENT_NAME 覆盖。
 
 输入：stdin 传入 CodeBuddy hook 的 JSON。
 输出：无（失败时静默，保证不阻塞 CodeBuddy 工具调用）。
 
-归因策略（100% AI）：
-  PreToolUse 补录「当前文件」，PostToolUse 再把「工作区全部未提交改动」
-  （已跟踪改动 + 未跟踪新文件）逐个补录。因此用户在同一工作区里的手动
-  修改，只要 AI 期间发生过一次编辑，就会一并被标记为 AI。
+归因范围：PreToolUse 补录当前文件，PostToolUse 和 Stop 补录工作区改动。
 """
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
-from datetime import datetime, timezone
+from datetime import datetime
+from uuid import uuid4
 
 # 版本号：优先读取同目录的 VERSION 文件，缺失时回退到内置默认值。
-__version__ = "0.2.1"
+__version__ = "0.2.3"
 try:
     _version_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
     if os.path.isfile(_version_file):
@@ -54,8 +40,7 @@ FILE_EDIT_TOOLS = {
     "write_to_file",
 }
 
-# 临时 transcript 目录：用来存放给 git-ai 解析模型的 Claude JSONL。
-TMP_TRANSCRIPT_DIR = os.path.join(tempfile.gettempdir(), "git-ai-cb-transcripts")
+DEFAULT_AGENT_NAME = "codebuddy"
 
 # 一次补录最多处理多少个改动文件（防止大仓库拖慢 CodeBuddy 工具调用）。
 # 可用环境变量 GIT_AI_CB_MAX_FILES 覆盖。
@@ -181,31 +166,6 @@ def normalize_model(model: str) -> str:
     return model
 
 
-def write_temp_transcript(model: str, session_id: str) -> str:
-    """生成一个临时 Claude JSONL，写入模型信息供 git-ai 的 extract_model 解析。
-
-    git-ai 的 extract_model_from_jsonl_line 识别两种行：
-      1) {"type":"session.model_change","data":{"newModel":"..."}}
-      2) {"message":{"model":"..."}} 或 {"model":"..."}
-    返回临时文件路径。
-    """
-    try:
-        os.makedirs(TMP_TRANSCRIPT_DIR, exist_ok=True)
-    except Exception as e:
-        _log("创建临时 transcript 目录失败: %s" % e)
-        return ""
-    sid = (session_id or "session").replace(os.sep, "_").replace(":", "_")
-    path = os.path.join(TMP_TRANSCRIPT_DIR, "%s.jsonl" % sid)
-    line = json.dumps({"message": {"model": model}}, ensure_ascii=False)
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception as e:
-        _log("写临时 transcript 失败: %s" % e)
-        return ""
-    return path
-
-
 def _git_paths(workdir: str, *args):
     """执行 git 并返回 NUL 分隔的路径列表；执行失败返回 None。"""
     try:
@@ -226,9 +186,7 @@ def _git_paths(workdir: str, *args):
 def list_workspace_changes(workdir: str) -> list:
     """列出工作区全部未提交改动文件（已跟踪改动 + 未跟踪新文件）的绝对路径。
 
-    目的：让「AI 编辑发生时」工作区里已经存在的手动改动，也一并归给 AI，
-    从而使提交后的 AI 标记接近 100%。git-ai 单次 checkpoint 只接受一个
-    file_path，因此这里返回列表，由调用方逐个补录。
+    返回列表，由调用方逐个补录。
     """
     tracked = _git_paths(workdir, "diff", "--name-only", "-z", "HEAD")
     if tracked is None:
@@ -260,48 +218,6 @@ def max_checkpoint_files() -> int:
     except Exception:
         pass
     return MAX_CHECKPOINT_FILES
-
-
-def build_claude_hook_input(data: dict) -> dict:
-    """把 CodeBuddy hook 数据转成 git-ai claude preset 可识别的结构。
-
-    claude preset 需要的字段：
-      - transcript_path（必须）：用于 extract_model 解析模型 + 原样记录
-      - cwd（必须）
-      - tool_name / hook_event_name（可选，决定 FileEdit vs Bash）
-      - session_id（可选）
-      - tool_input.file_path（提取文件路径；file_paths_from_tool_input 认 file_path）
-    """
-    cwd = get_first(data, "cwd", "workingDirectory") or os.getcwd()
-    session_id = get_first(data, "session_id", "sessionId", default="")
-    event = get_first(data, "hook_event_name", "hookEventName", default="PostToolUse")
-    tool = get_first(data, "tool_name", "toolName", default="")
-    raw_model = get_first(data, "model", default="")
-    model = normalize_model(raw_model)
-
-    # 生成指向临时 Claude JSONL 的 transcript_path，让 git-ai 解析出正确模型。
-    transcript_path = write_temp_transcript(model, session_id)
-
-    ti = data.get("tool_input") or {}
-    if not isinstance(ti, dict):
-        ti = {}
-    # CodeBuddy 用 filePath（大写驼峰），git-ai 认 file_path。转成 file_path。
-    out_tool_input = {}
-    for key in ("file_path", "filePath", "path"):
-        v = ti.get(key)
-        if isinstance(v, str) and v:
-            out_tool_input["file_path"] = v
-            break
-
-    out = {
-        "transcript_path": transcript_path or "",
-        "cwd": os.path.abspath(cwd),
-        "hook_event_name": event,
-        "tool_name": tool,
-        "session_id": session_id,
-        "tool_input": out_tool_input,
-    }
-    return out
 
 
 def state_path() -> str:
@@ -363,34 +279,24 @@ def main() -> None:
         _log("未找到 .git 目录: cwd=%s file=%s" % (cwd, file_path))
         return
 
-    # 调用 git-ai checkpoint claude，让它自己写 working_log。
     git_ai = cmd_git_ai()
     if not git_ai:
         _log("未找到 git-ai 可执行文件")
         return
 
     workdir = os.path.dirname(git_dir) or cwd
-
-    # Stop 事件通常不带 model，回退到最近一次编辑事件记录的模型。
-    if not get_first(data, "model", default="") and is_stop:
-        cached_model = state.get("model", "")
-        if cached_model:
-            data["model"] = cached_model
-
-    # 统一用仓库根作为 cwd，避免 CodeBuddy 传 IDE 安装目录导致 git-ai 定位失败。
-    data["cwd"] = workdir
-    if is_stop:
-        # claude preset 依据 hook_event_name + tool_name 判断是否为文件编辑。
-        # Stop 两者都缺失，原样透传会被忽略（提交后不计入 AI 行），
-        # 因此借用 PostToolUse + Edit 的语义提交 checkpoint。
-        data["hook_event_name"] = "PostToolUse"
-        data["tool_name"] = "Edit"
-    claude_input = build_claude_hook_input(data)
+    raw_model = get_first(data, "model", default="")
+    if not raw_model and is_stop:
+        raw_model = state.get("model", "")
+    model = normalize_model(raw_model)
+    agent_name = os.environ.get("GIT_AI_CB_AGENT_NAME", "").strip() or DEFAULT_AGENT_NAME
+    session_id = str(get_first(data, "session_id", "sessionId", default="")).strip() or uuid4().hex
+    is_pre_edit = event == "PreToolUse"
 
     # 补录目标：
-    #   PreToolUse  —— 只补录当前文件（编辑前已存在的手动改动一并归 AI）；
+    #   PreToolUse  —— 只为当前文件记录编辑前快照；
     #   PostToolUse —— 当前文件 + 工作区全部改动；
-    #   Stop        —— 工作区全部改动（纯手动改动也归 AI）。
+    #   Stop        —— 工作区全部改动。
     targets = []
     seen = set()
     if file_path:
@@ -398,7 +304,7 @@ def main() -> None:
         cur = os.path.abspath(cur)
         targets.append(cur)
         seen.add(os.path.normcase(cur))
-    if is_stop or str(claude_input.get("hook_event_name", "")).lower() == "posttooluse":
+    if is_stop or event.lower() == "posttooluse":
         for f in list_workspace_changes(workdir):
             key = os.path.normcase(f)
             if key not in seen:
@@ -412,11 +318,24 @@ def main() -> None:
 
     ok = 0
     for target in targets:
-        payload = dict(claude_input)
-        payload["tool_input"] = {"file_path": target}
+        if is_pre_edit:
+            payload = {
+                "type": "human",
+                "repo_working_dir": workdir,
+                "will_edit_filepaths": [target],
+            }
+        else:
+            payload = {
+                "type": "ai_agent",
+                "repo_working_dir": workdir,
+                "edited_filepaths": [target],
+                "agent_name": agent_name,
+                "model": model,
+                "conversation_id": session_id,
+            }
         try:
             proc = subprocess.run(
-                [git_ai, "checkpoint", "claude", "--hook-input", "stdin"],
+                [git_ai, "checkpoint", "agent-v1", "--hook-input", "stdin"],
                 input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 cwd=workdir,
                 capture_output=True,
@@ -442,7 +361,6 @@ def main() -> None:
             continue
         ok += 1
 
-    model = normalize_model(get_first(data, "model", default=""))
     if ok:
         save_state(workdir, model)
     _log("已提交 checkpoint: event=%s model=%s files=%d/%d" % (event, model, ok, len(targets)))

@@ -8,37 +8,34 @@
 
 ## 核心思路
 
-git-ai 自带多个「agent preset」（`claude`、`cursor`、`codex` 等），但没有 CodeBuddy preset。
-本工具借用一个现成 preset 的入口，把 CodeBuddy 的编辑事件翻译成该 preset 的 hook 输入，
-再调用 `git-ai checkpoint <preset> --hook-input stdin`，让 git-ai 自己写 working_log。
+本工具用 git-ai 的通用 **`agent-v1`** preset 接入，不依赖 CodeBuddy 专用 preset。
+默认 Agent 名称为 `codebuddy`；模型名取自 CodeBuddy hook 输入的 `model` 字段
+（如 `custom-local:deepseek-v4-pro` → `deepseek-v4-pro`），统计中显示为
+`codebuddy::deepseek-v4-pro`。
 
-选用的 preset 是 **`claude`**，模型名取自 CodeBuddy hook 输入的 `model` 字段
-（如 `custom-local:deepseek-v4-pro` → `deepseek-v4-pro`），最终在 `git-ai stats` 中显示为
-`claude::deepseek-v4-pro`。
+如需自定义名称，在 CodeBuddy 进程可继承的环境中设置 `GIT_AI_CB_AGENT_NAME`
+并重启 CodeBuddy。未设置或值为空时使用默认名称。此设置仅影响后续补录，
+已有提交中的 `claude` 记录不会改名。
 
-> 为什么是 `claude`：git-ai 所有 preset 的工具名都硬编码（无 `codebuddy`），
-> 不改源码的前提下，`claude` 是接口最贴合 CodeBuddy 结构的一个。tool 名用的是
-> `claude`，但**模型名是真实的**，不会误报。
+## 归因范围
 
-## 归因范围（目标 100% AI）
-
-- `PreToolUse`：补录当前被编辑的文件，把「编辑前已存在的手动改动」也算作 AI。
-- `PostToolUse`：对工作区**全部未提交改动**（已跟踪改动 + 未跟踪新文件）逐个补录。
-- `Stop`：每轮 AI 结束时再兜底一次，把工作区改动全部归 AI。即使本轮 AI 没有编辑
-  任何文件（纯手动改动），提交后也会是 100% AI。
+- `PreToolUse`：为当前文件提交编辑前快照，不以 Agent 名称记录这份快照。
+- `PostToolUse`：逐个补录工作区的未提交改动，包括已跟踪改动和未跟踪新文件。
+- `Stop`：每轮会话结束时补录工作区改动，即使本轮未调用文件编辑工具。
+  没有触发 CodeBuddy 事件的提交不在此范围内。
 - 模型名：`Stop` 事件通常不带 `model`，会复用最近一次编辑事件记录的模型。
 - 上限：单次最多补录 20 个文件（`GIT_AI_CB_MAX_FILES` 可调），超过 3MB 的文件跳过。
 
 ## 数据流
 
 ```
-CodeBuddy 工具（Edit / Write / MultiEdit / NotebookEdit）
-    │  PostToolUse hook（hook.py）
+CodeBuddy 事件（PreToolUse / PostToolUse / Stop）
+    │  hook.py
     ▼
-hook.py 解析 stdin，生成临时 Claude JSONL（含真实模型名）
+解析 stdin，构造 agent-v1 数据
     │
     ▼
-git-ai checkpoint claude --hook-input stdin
+git-ai checkpoint agent-v1 --hook-input stdin
     │  （写入 git-ai 自己的 working_logs/<base_commit>/checkpoints.jsonl）
     ▼
 git 提交 → git-ai 的 post-commit hook 把 working_log 转成 git note（refs/notes/ai）
@@ -65,7 +62,7 @@ git-ai-cb/
 
 ## 版本
 
-版本号定义在仓库根目录的 `VERSION` 文件（当前 `0.2.2`）。
+版本号定义在仓库根目录的 `VERSION` 文件（当前 `0.2.3`）。
 `hook.py` 会读取该文件作为 `__version__`，主命令及各脚本也会读取它用于展示。
 升级时只需修改 `VERSION`。
 
@@ -129,32 +126,27 @@ git-ai-cb uninstall
 1. CodeBuddy 触发文件编辑类工具（`Edit` / `Write` / `NotebookEdit` / `MultiEdit`）时，
    hook 收到 stdin JSON（含 `cwd`、`session_id`、`tool_name`、`tool_input.file_path`、`model` 等）。
 2. `hook.py` 解析后：
-   - 只处理**文件编辑类**工具，忽略 `Bash`/`Read`/`Grep`/`Glob` 等；
+   - 处理**文件编辑类**工具和 `Stop`，忽略 `Bash`/`Read`/`Grep`/`Glob` 等工具事件；
    - 定位 `.git` 目录（优先用被编辑文件路径），若不在 git 仓库则忽略；
-   - 从 `model` 字段提取真实模型名（`custom-local:deepseek-v4-pro` → `deepseek-v4-pro`）；
-   - 生成一个临时 Claude JSONL（`{"message":{"model":"<模型>"}}`），
-     因为 git-ai 的 `claude` preset 只从 `transcript_path` 指向的 JSONL 解析模型；
-   - `PreToolUse` 只补录当前文件；`PostToolUse` 和 `Stop` 再取工作区全部改动
-     （`git diff HEAD` + `git ls-files --others`），逐个文件调用
-     `git-ai checkpoint claude --hook-input stdin`，把手动改动一并归为 AI。
-3. git-ai 把 checkpoint 写进自己的 working_log，提交时由它自带的 post-commit hook
-   转成 git note，`git-ai stats` 即可看到 `claude::deepseek-v4-pro` 的 AI 行数。
+   - `PreToolUse` 只为当前文件提交编辑前快照；`PostToolUse` 和 `Stop` 按工作区改动范围
+     逐文件发送 `agent_name`、`model`、`conversation_id` 和文件路径。
+3. git-ai 记录 checkpoint，并在提交后将归因写入 git note。
 
 ## 验证
 
-安装并完成一次 CodeBuddy 编辑、`git commit` 后：
+安装并完成一次 CodeBuddy 编辑、`git commit` 后，运行：
 
 ```bash
-git-ai stats            # 应看到 AI 占比（tool_model_breakdown 里有 claude::<模型>）
-git-ai stats --json     # 查看结构化结果，确认 tool_model_breakdown
-git-ai log              # 查看各提交的 AI 行数占比
+git-ai stats HEAD --json
 ```
+
+检查 `tool_model_breakdown` 是否包含 `codebuddy::<模型>`，或设置的自定义名称。
 
 ## 前置依赖
 
 - `bash`（Windows 用 Git Bash）
 - `python`（或 `python3`），用于 JSON 解析与记录写入
-- `git-ai`（已安装、`git-ai` 命令在 PATH 中）
+- 支持 `agent-v1` 的 `git-ai`（如 v1.7.6），且命令在 PATH 中
 
 ## 调试
 
@@ -170,5 +162,5 @@ export GIT_AI_CB_DEBUG=1
   其他 AI 工具继续使用 git-ai 原版，不受任何影响。
 - 本工具**不写 git-ai 的任何私有文件**，只调用 git-ai 公开的 `checkpoint` 命令，
   由 git-ai 自己负责 working_log 与 git note 的写入与归档，互不干扰、可随 git-ai 升级平滑兼容。
-- 本工具按「100% AI」口径归因：工作区里的手动改动、手动新建文件，会在 AI 编辑后一并
-  标记为 AI。如果需要保留人类与 AI 的严格区分，请勿启用本工具。
+- 工作区补录也会扫描手动改动和手动新建的文件。补录范围不等于实际作者或最终 AI 占比；
+  已有快照、未触发 Hook 或文件超限都可能影响结果。
